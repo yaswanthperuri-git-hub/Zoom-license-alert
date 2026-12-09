@@ -5,6 +5,9 @@ const SLACK_URL = process.env.SLACK_WEBHOOK_URL;
 const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL;
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 
+const SNAPSHOT_VERSION = 2;
+const MAX_ALERTS_PER_RUN = 5;
+
 async function getZoomToken() {
   const res = await fetch(`https://zoom.us/oauth/token?grant_type=account_credentials&account_id=${ZOOM_ACCOUNT_ID}`, {
     method: 'POST',
@@ -22,36 +25,30 @@ async function getAllUsers(token) {
   let nextPageToken = '';
   do {
     const url = `https://api.zoom.us/v2/users?page_size=300&status=active${nextPageToken ? `&next_page_token=${nextPageToken}` : ''}`;
-    const res = await fetch(url, {
-      headers: { 'Authorization': `Bearer ${token}` }
-    });
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json();
     users = users.concat(data.users || []);
     nextPageToken = data.next_page_token || '';
   } while (nextPageToken);
-  console.log(`Total users fetched: ${users.length}`);
   return users;
 }
 
-async function getUserDetails(token, userId) {
-  const [userRes, addonsRes] = await Promise.all([
-    fetch(`https://api.zoom.us/v2/users/${userId}`, {
-      headers: { 'Authorization': `Bearer ${token}` }
-    }),
-    fetch(`https://api.zoom.us/v2/users/${userId}/addons`, {
-      headers: { 'Authorization': `Bearer ${token}` }
-    })
-  ]);
-  const user = await userRes.json();
-  const addons = await addonsRes.json();
-  user.addons_data = addons?.addons || [];
-  return user;
+async function getUserSettings(token, userId) {
+  const res = await fetch(`https://api.zoom.us/v2/users/${userId}/settings`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  const data = await res.json();
+  if (!res.ok || !data.feature) {
+    console.log(`Settings error for ${userId}:`, JSON.stringify(data).slice(0, 200));
+    return null;
+  }
+  return data;
 }
 
 async function redisGet(key) {
   try {
     const res = await fetch(`${UPSTASH_URL}/get/${encodeURIComponent(key)}`, {
-      headers: { 'Authorization': `Bearer ${UPSTASH_TOKEN}` }
+      headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
     });
     const data = await res.json();
     return data.result ? JSON.parse(data.result) : null;
@@ -62,16 +59,11 @@ async function redisGet(key) {
 
 async function redisSet(key, value) {
   try {
-    const res = await fetch(`${UPSTASH_URL}/set/${encodeURIComponent(key)}`, {
+    await fetch(`${UPSTASH_URL}/set/${encodeURIComponent(key)}`, {
       method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${UPSTASH_TOKEN}`,
-        'Content-Type': 'application/json'
-      },
+      headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(JSON.stringify(value))
     });
-    const data = await res.json();
-    console.log(`Redis set [${key}]: ${data.result}`);
   } catch (e) {
     console.log('Redis set error:', e.message);
   }
@@ -79,114 +71,88 @@ async function redisSet(key, value) {
 
 async function sendSlackAlert(name, email, updateText) {
   const timeStr = new Date().toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
+    timeZone: 'Asia/Kolkata', month: 'short', day: 'numeric',
+    year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true
   });
-
   await fetch(SLACK_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      blocks: [
-        {
-          type: 'section',
-          text: {
-            type: 'mrkdwn',
-            text: `<!here> *Zoom License Changed*\n*Account Name:* ${name}\n*Account Email:* ${email}\n*Update:* ${updateText}\n*Time:* ${timeStr}`
-          }
+      blocks: [{
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `<!here> *Zoom License Changed*\n*Account Name:* ${name}\n*Account Email:* ${email}\n*Update:* ${updateText}\n*Time:* ${timeStr}`
         }
-      ]
+      }]
     })
   });
-  console.log('Slack alert sent for:', email);
 }
 
 module.exports = async function handler(req, res) {
   try {
-    console.log('Cron started');
     const token = await getZoomToken();
     if (!token) return res.status(500).send('Token error');
 
     const users = await getAllUsers(token);
+    let alerts = 0;
 
     for (const user of users) {
-      const details = await getUserDetails(token, user.id);
-      const email = details.email;
-      const name = `${details.first_name} ${details.last_name}`;
-      const addons = details.addons_data || [];
+      const settings = await getUserSettings(token, user.id);
+      if (!settings) continue; // never save or compare on failed calls
 
-      // Extract webinar info from addons
-      const webinarAddon = addons.find(a =>
-        a.name?.toLowerCase().includes('webinar') ||
-        a.label?.toLowerCase().includes('webinar')
-      );
-      const largeMeetingAddon = addons.find(a =>
-        a.name?.toLowerCase().includes('large') ||
-        a.label?.toLowerCase().includes('large')
-      );
+      const name = `${user.first_name} ${user.last_name}`;
+      const email = user.email;
+      const f = settings.feature;
 
       const current = {
-        webinar: !!webinarAddon,
-        webinar_name: webinarAddon?.name || webinarAddon?.label || '',
-        large_meeting: !!largeMeetingAddon,
-        large_meeting_name: largeMeetingAddon?.name || largeMeetingAddon?.label || '',
-        addons_snapshot: JSON.stringify(addons.map(a => a.name || a.label || a.id).sort())
+        v: SNAPSHOT_VERSION,
+        webinar: f.webinar === true,
+        webinar_capacity: f.webinar_capacity || 0,
+        large_meeting: f.large_meeting === true,
+        large_meeting_capacity: f.large_meeting_capacity || 0
       };
 
-      console.log(`${email}: webinar=${current.webinar} large=${current.large_meeting} addons=${current.addons_snapshot}`);
-
-      const key = `zoom_user_${user.id}`;
+      const key = `zoom_license_v2_${user.id}`;
       const previous = await redisGet(key);
 
-      if (previous) {
-        // Only compare addons_snapshot — ignore everything else
-        if (previous.addons_snapshot === current.addons_snapshot) {
-          console.log(`No changes for ${email}`);
-        } else {
-          console.log(`Changes detected for ${email}`);
-          const changes = [];
+      if (previous && previous.v === SNAPSHOT_VERSION) {
+        const changes = [];
 
-          // Webinar check
-          if (!previous.webinar && current.webinar) {
-            changes.push(`Webinar license (${current.webinar_name}) has been added`);
-          } else if (previous.webinar && !current.webinar) {
-            changes.push(`Webinar license has been removed. No license has been mapped`);
-          }
+        if (!previous.large_meeting && current.large_meeting) {
+          changes.push(`Large Meeting license (${current.large_meeting_capacity} capacity) has been added`);
+        } else if (previous.large_meeting && !current.large_meeting) {
+          changes.push(`Large Meeting license has been removed. No license has been mapped`);
+        } else if (previous.large_meeting && current.large_meeting &&
+                   previous.large_meeting_capacity !== current.large_meeting_capacity) {
+          changes.push(`Large Meeting capacity changed from ${previous.large_meeting_capacity} to ${current.large_meeting_capacity}`);
+        }
 
-          // Large meeting check
-          if (!previous.large_meeting && current.large_meeting) {
-            changes.push(`Large Meeting license (${current.large_meeting_name}) has been added`);
-          } else if (previous.large_meeting && !current.large_meeting) {
-            changes.push(`Large Meeting license has been removed. No license has been mapped`);
-          }
+        if (!previous.webinar && current.webinar) {
+          changes.push(`Webinar license (${current.webinar_capacity} capacity) has been added`);
+        } else if (previous.webinar && !current.webinar) {
+          changes.push(`Webinar license has been removed. No license has been mapped`);
+        } else if (previous.webinar && current.webinar &&
+                   previous.webinar_capacity !== current.webinar_capacity) {
+          changes.push(`Webinar capacity changed from ${previous.webinar_capacity} to ${current.webinar_capacity}`);
+        }
 
-          // Fallback if specific type not detected
-          if (changes.length === 0) {
-            const prev = JSON.parse(previous.addons_snapshot);
-            const curr = JSON.parse(current.addons_snapshot);
-            const added = curr.filter(a => !prev.includes(a));
-            const removed = prev.filter(a => !curr.includes(a));
-            if (added.length > 0) changes.push(`License added: ${added.join(', ')}`);
-            if (removed.length > 0) changes.push(`License removed: ${removed.join(', ')}`);
-          }
-
-          if (changes.length > 0) {
+        if (changes.length > 0) {
+          if (alerts < MAX_ALERTS_PER_RUN) {
             await sendSlackAlert(name, email, changes.join('\n'));
+            alerts++;
+          } else {
+            console.log(`Alert cap reached, skipped ${email}`);
           }
         }
       } else {
-        console.log(`First run for ${email} — saving snapshot`);
+        console.log(`Baseline saved for ${email}`);
       }
 
       await redisSet(key, current);
     }
 
-    console.log('Cron completed');
+    console.log(`Cron completed. Alerts sent: ${alerts}`);
     res.status(200).send('Cron completed');
   } catch (err) {
     console.error('Cron error:', err);
